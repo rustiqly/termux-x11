@@ -222,10 +222,10 @@ public class MainActivity extends AppCompatActivity {
 
             return mInputHandler.handleTouchEvent(lorieParent, lorieView, e);
         });
-        lorieParent.setOnHoverListener((v, e) -> mInputHandler.handleTouchEvent(lorieParent, lorieView, e));
-        lorieParent.setOnGenericMotionListener((v, e) -> mInputHandler.handleTouchEvent(lorieParent, lorieView, e));
-        lorieView.setOnCapturedPointerListener((v, e) -> mInputHandler.handleTouchEvent(lorieView, lorieView, e));
-        lorieParent.setOnCapturedPointerListener((v, e) -> mInputHandler.handleTouchEvent(lorieView, lorieView, e));
+        lorieParent.setOnHoverListener((v, e) -> mInputHandler.handleHoverEvent(lorieParent, lorieView, e));
+        lorieParent.setOnGenericMotionListener((v, e) -> mInputHandler.handleGenericMotionEvent(lorieParent, lorieView, e));
+        lorieView.setOnCapturedPointerListener((v, e) -> mInputHandler.handleCapturedPointerEvent(lorieView, lorieView, e));
+        lorieParent.setOnCapturedPointerListener((v, e) -> mInputHandler.handleCapturedPointerEvent(lorieView, lorieView, e));
         lorieView.setOnKeyListener(mLorieKeyListener);
 
         lorieView.setCallback((surfaceWidth, surfaceHeight, screenWidth, screenHeight) -> {
