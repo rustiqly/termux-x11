@@ -693,6 +693,11 @@ public class LorieView extends SurfaceView implements InputStub {
 
     @Override
     public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            MainActivity a = MainActivity.getInstance();
+            if (a != null && a.getLorieView() == this)
+                a.noteDirectSurfaceInput();
+        }
         if (imeBuggyKeys.contains(event.getKeyCode())) {
             // IME does not handle/send events for some keys correctly correctly.
             // So we should send key release manually in the case if IME will not send it...
@@ -714,6 +719,11 @@ public class LorieView extends SurfaceView implements InputStub {
         // workaround decides below: the host's "has a hardware keyboard typed recently?" reading
         // is fed from this single point (see HardwareKeyWatch).
         HardwareKeyWatch.note(event);
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            MainActivity a = MainActivity.getInstance();
+            if (a != null && a.getLorieView() == this)
+                a.noteDirectSurfaceInput();
+        }
         if (imeBuggyKeys.contains(event.getKeyCode())) {
             // remove messages we posted in dispatchKeyEventPreIme
             int action = event.getAction();

@@ -36,7 +36,8 @@ public class KeyInterceptor extends AccessibilityService {
     private static final Handler handler = new Handler(Looper.getMainLooper());
     private static KeyInterceptor self;
     private static boolean launchedAutomatically = false;
-    private boolean enabled = false;
+    private final KeyFilterPolicy.State filterState = new KeyFilterPolicy.State();
+    private boolean serviceConnected = false;
 
     /**
      * r8: the display the X activity is docked on while keyboards and pointers are
@@ -48,7 +49,12 @@ public class KeyInterceptor extends AccessibilityService {
     private boolean watching = false;
 
     public KeyInterceptor() {
-        self = this;
+    }
+
+    /** True while the accessibility service is connected and filtering key events. */
+    public static boolean isFilterEnabled() {
+        KeyInterceptor s = self;
+        return s != null && s.serviceConnected && s.filterState.isEnabled();
     }
 
     /**
@@ -103,6 +109,10 @@ public class KeyInterceptor extends AccessibilityService {
             return;
 
         if (self != null) {
+            handler.removeCallbacks(disableImmediatelyCallback);
+            self.serviceConnected = false;
+            self.dockedDisplay = Display.INVALID_DISPLAY;
+            self.filterState.reset();
             self.disableSelf();
             self.pressedKeys.clear();
             self = null;
@@ -116,12 +126,17 @@ public class KeyInterceptor extends AccessibilityService {
 
     private static final Runnable disableImmediatelyCallback = KeyInterceptor::disableImmediately;
     private static void disableImmediately() {
-        if (self == null)
+        KeyInterceptor s = self;
+        if (s == null || !s.serviceConnected)
             return;
 
-        android.util.Log.d("KeyInterceptor", "disabling interception service");
-        self.applyServiceInfo(false, self.dockedDisplay != Display.INVALID_DISPLAY);
-        self.enabled = false;
+        MainActivity a = MainActivity.getInstance();
+        KeyFilterPolicy.Inputs inputs = s.inputsNow(a);
+        KeyFilterPolicy.Action action = s.filterState.onDisableTimeout(inputs.shouldEnable());
+        if (action == KeyFilterPolicy.Action.DISABLE) {
+            s.applyServiceInfo(false, s.dockedDisplay != Display.INVALID_DISPLAY);
+            android.util.Log.i(TAG, "input: filter off (" + inputs.summary() + ")");
+        }
     }
 
     /**
@@ -175,57 +190,121 @@ public class KeyInterceptor extends AccessibilityService {
         return "kbd=" + keyboards + " pointer=" + pointers;
     }
 
+    /** Live inputs to {@link KeyFilterPolicy}, sampled on the main thread. */
+    private KeyFilterPolicy.Inputs inputsNow(MainActivity a) {
+        if (a == null) {
+            return new KeyFilterPolicy.Inputs(
+                    false, false, false, false, false, false, false, false, false);
+        }
+        boolean alive = !a.isFinishing() && !a.isDestroyed();
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        boolean locked = km != null && km.isKeyguardLocked();
+        return new KeyFilterPolicy.Inputs(
+                alive,
+                a.hasAnyWindowFocus(),
+                a.isResumedForInput(),
+                a.isSurfaceVisibleForInput(),
+                a.isWindowFocusLostForInput(),
+                a.isSurfaceInputActive(),
+                locked,
+                !pressedKeys.isEmpty(),
+                dockedDisplay != Display.INVALID_DISPLAY);
+    }
+
     public static void recheck() {
         KeyInterceptor s = self;
-        if (s == null)
+        if (s == null || !s.serviceConnected)
             return;
         MainActivity a = MainActivity.getInstance();
 
         // r8: docked or not, decided fresh. A change applies the pointer sources at
         // once in both directions: a mouse must never stay with the service after an undock.
         int docked = s.dockedDisplayNow(a);
-        if (docked != s.dockedDisplay) {
-            boolean wasDocked = s.dockedDisplay != Display.INVALID_DISPLAY;
-            boolean isDocked = docked != Display.INVALID_DISPLAY;
+        boolean dockedChanged = docked != s.dockedDisplay;
+        boolean wasDocked = s.dockedDisplay != Display.INVALID_DISPLAY;
+        boolean isDocked = docked != Display.INVALID_DISPLAY;
+        if (dockedChanged) {
             s.dockedDisplay = docked;
             if (!isDocked)
                 s.pointer.releaseAll(xSink(a));
-            if (isDocked) {
+        }
+
+        KeyFilterPolicy.Inputs inputs = s.inputsNow(a);
+        KeyFilterPolicy.Action action = s.filterState.recheck(inputs.shouldEnable());
+        boolean serviceInfoApplied = false;
+
+        switch (action) {
+            case ENABLE:
                 handler.removeCallbacks(disableImmediatelyCallback);
-                s.enabled = true;
-            }
-            s.applyServiceInfo(s.enabled, isDocked);
+                s.applyServiceInfo(true, isDocked);
+                serviceInfoApplied = true;
+                android.util.Log.i(TAG, "input: filter on (" + inputs.summary() + ")");
+                break;
+            case CANCEL_DISABLE:
+                handler.removeCallbacks(disableImmediatelyCallback);
+                break;
+            case SCHEDULE_DISABLE:
+                // Changing service info interrupts in-flight Android dragging gestures (pulling
+                // down the notification bar or swiping up to recents), so wait for the safety
+                // delay before dropping the key filter, and never stack duplicate posts.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !handler.hasCallbacks(disableImmediatelyCallback)) {
+                    handler.postDelayed(disableImmediatelyCallback, KeyFilterPolicy.DISABLE_DELAY_MS);
+                }
+                break;
+            case DISABLE:
+                s.applyServiceInfo(false, isDocked);
+                serviceInfoApplied = true;
+                android.util.Log.i(TAG, "input: filter off (" + inputs.summary() + ")");
+                break;
+            case NOOP:
+                break;
+        }
+
+        if (dockedChanged) {
+            if (!serviceInfoApplied)
+                s.applyServiceInfo(s.filterState.isEnabled(), isDocked);
             if (isDocked)
                 android.util.Log.i(TAG, "input: docked capture on display=" + docked + " " + deviceCounts());
             else if (wasDocked)
                 android.util.Log.i(TAG, "input: capture off");
-        }
-
-        boolean shouldBeEnabled = a != null && (a.hasWindowFocus() || !s.pressedKeys.isEmpty()
-                || s.dockedDisplay != Display.INVALID_DISPLAY);
-        if (shouldBeEnabled != s.enabled) {
-            if (shouldBeEnabled) {
-                handler.removeCallbacks(disableImmediatelyCallback);
-                android.util.Log.d("KeyInterceptor", "enabling interception service");
-                s.applyServiceInfo(true, s.dockedDisplay != Display.INVALID_DISPLAY);
-                s.enabled = true;
-            } else
-                // In the case if service info is changed Android current dragging processes
-                // so it is impossible to pull notification bar or call recents screen by swiping activity up.
-                handler.postDelayed(disableImmediatelyCallback, 120000);
         }
     }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        self = this;
+        serviceConnected = true;
+        dockedDisplay = Display.INVALID_DISPLAY;
+        filterState.reset();
+        handler.removeCallbacks(disableImmediatelyCallback);
         watch();
         recheck();
     }
 
     @Override
-    public void onDestroy() {
+    public boolean onUnbind(Intent intent) {
+        serviceConnected = false;
+        dockedDisplay = Display.INVALID_DISPLAY;
+        handler.removeCallbacks(disableImmediatelyCallback);
+        filterState.reset();
+        pressedKeys.clear();
         unwatch();
+        if (self == this)
+            self = null;
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        serviceConnected = false;
+        dockedDisplay = Display.INVALID_DISPLAY;
+        handler.removeCallbacks(disableImmediatelyCallback);
+        filterState.reset();
+        pressedKeys.clear();
+        unwatch();
+        if (self == this)
+            self = null;
         super.onDestroy();
     }
 
@@ -370,7 +449,7 @@ public class KeyInterceptor extends AccessibilityService {
         if (intercept || (event.getAction() == KeyEvent.ACTION_UP && pressedKeys.contains(event.getKeyCode())))
             ret = instance.handleKey(event);
 
-        if (intercept && event.getAction() == KeyEvent.ACTION_DOWN)
+        if (intercept && ret && event.getAction() == KeyEvent.ACTION_DOWN)
             pressedKeys.add(event.getKeyCode());
         else
         // We should send key releases to activity for the case if user was pressing some keys when Activity lost focus.
