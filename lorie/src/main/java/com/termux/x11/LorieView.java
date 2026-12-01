@@ -646,6 +646,11 @@ public class LorieView extends FrameLayout implements InputStub {
 
     @Override
     public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            MainActivity activity = MainActivity.getInstance();
+            if (activity != null && activity.getLorieView() == this)
+                activity.noteDirectSurfaceInput();
+        }
         if (imeBuggyKeys.contains(event.getKeyCode())) {
             // IME does not handle/send events for some keys correctly correctly.
             // So we should send key release manually in the case if IME will not send it...
@@ -663,6 +668,11 @@ public class LorieView extends FrameLayout implements InputStub {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            MainActivity activity = MainActivity.getInstance();
+            if (activity != null && activity.getLorieView() == this)
+                activity.noteDirectSurfaceInput();
+        }
         // Every physical key the focused view is handed passes here, whatever the scancode
         // workaround decides below: the host's "has a hardware keyboard typed recently?" reading
         // is fed from this single point (see HardwareKeyWatch).

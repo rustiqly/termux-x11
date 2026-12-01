@@ -11,6 +11,7 @@ import android.annotation.SuppressLint;
 import android.app.ActivityOptions;
 import android.app.AppOpsManager;
 import android.app.PictureInPictureParams;
+import android.app.KeyguardManager;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -78,6 +79,7 @@ import com.termux.x11.input.InputStub;
 import com.termux.x11.input.TouchInputHandler;
 import com.termux.x11.utils.HardwareKeyWatch;
 import com.termux.x11.utils.KeyboardCapture;
+import com.termux.x11.utils.KeyFilterPolicy;
 import com.termux.x11.utils.SamsungDexUtils;
 import com.termux.x11.utils.ImeHeightProvider;
 import com.termux.x11.utils.KeyInterceptor;
@@ -379,17 +381,17 @@ public class MainActivity extends AppCompatActivity {
         lorieParent.setOnTouchListener((v, e) -> {
             // Avoid batched MotionEvent objects and reduce potential latency.
             // For reference: https://developer.android.com/develop/ui/views/touch-and-input/stylus-input/advanced-stylus-features#rendering.
-            if (e.getAction() == MotionEvent.ACTION_DOWN)
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
                 lorieParent.requestUnbufferedDispatch(e);
+                noteDirectSurfaceInput();
+            }
 
             return mInputHandler.handleTouchEvent(lorieParent, lorieView, e);
         });
-        lorieParent.setOnHoverListener((v, e) -> mInputHandler.handleTouchEvent(lorieParent, lorieView, e));
-        lorieParent.setOnGenericMotionListener((v, e) -> mInputHandler.handleTouchEvent(lorieParent, lorieView, e));
-        if (SDK_INT >= VERSION_CODES.O) {
-            lorieView.setOnCapturedPointerListener((v, e) -> mInputHandler.handleTouchEvent(lorieView, lorieView, e));
-            lorieParent.setOnCapturedPointerListener((v, e) -> mInputHandler.handleTouchEvent(lorieView, lorieView, e));
-        }
+        lorieParent.setOnHoverListener((v, e) -> mInputHandler.handleHoverEvent(lorieParent, lorieView, e));
+        lorieParent.setOnGenericMotionListener((v, e) -> mInputHandler.handleGenericMotionEvent(lorieParent, lorieView, e));
+        lorieView.setOnCapturedPointerListener((v, e) -> mInputHandler.handleCapturedPointerEvent(lorieView, lorieView, e));
+        lorieParent.setOnCapturedPointerListener((v, e) -> mInputHandler.handleCapturedPointerEvent(lorieView, lorieView, e));
         lorieView.setOnKeyListener(mLorieKeyListener);
 
         lorieView.setCallback((screenWidth, screenHeight, inputTransform) ->
@@ -469,6 +471,10 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        startedForInput = false;
+        resumedForInput = false;
+        windowFocusedForInput = false;
+        surfaceInputActive = false;
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
         if (mInputHandler != null)
@@ -481,10 +487,79 @@ public class MainActivity extends AppCompatActivity {
 
     /** r8: true between onStart and onStop, i.e. while this window can be seen. */
     private boolean startedForInput = false;
+    /** True between onResume and onPause, i.e. while this activity is foreground. */
+    private boolean resumedForInput = false;
+    /** Last value delivered by the platform's onWindowFocusChanged callback. */
+    private boolean windowFocusedForInput = false;
+    /** True after a real onWindowFocusChanged(false) until focus returns, resume, or surface input. */
+    private boolean windowFocusLostForInput = false;
+    /** True once direct key-down or touch-down input reached the X surface while resumed. */
+    private boolean surfaceInputActive = false;
 
     /** r8: docked input capture only runs while the X window is visible. */
     public boolean isStartedForInput() {
         return startedForInput;
+    }
+
+    public boolean isResumedForInput() {
+        return resumedForInput;
+    }
+
+    /** True when the activity, its decor view, its LorieView, or focus bookkeeping reports focus. */
+    public boolean hasAnyWindowFocus() {
+        if (hasWindowFocus() || windowFocusedForInput)
+            return true;
+        Window w = getWindow();
+        View decor = w == null ? null : w.getDecorView();
+        if (decor != null && decor.hasWindowFocus())
+            return true;
+        LorieView lorie = getLorieView();
+        return lorie != null && lorie.hasWindowFocus();
+    }
+
+    /** True while the activity is started, not in PiP, and the X surface or decor view is shown. */
+    public boolean isSurfaceVisibleForInput() {
+        if (!startedForInput || isInPictureInPictureMode || isInPictureInPictureMode())
+            return false;
+        LorieView lorie = getLorieView();
+        if (lorie != null && lorie.isShown())
+            return true;
+        Window w = getWindow();
+        View decor = w == null ? null : w.getDecorView();
+        return decor != null && decor.isShown();
+    }
+
+    public boolean isWindowFocusLostForInput() {
+        return windowFocusLostForInput;
+    }
+
+    public boolean isSurfaceInputActive() {
+        return surfaceInputActive;
+    }
+
+    /** Records direct key-down or touch-down input on the X surface so the key filter stays on. */
+    public void noteDirectSurfaceInput() {
+        if (!resumedForInput || isFinishing() || isDestroyed() || isInPictureInPictureMode || isInPictureInPictureMode())
+            return;
+        boolean changed = !surfaceInputActive || windowFocusLostForInput;
+        surfaceInputActive = true;
+        windowFocusLostForInput = false;
+        if (changed || !KeyInterceptor.isFilterEnabled())
+            KeyInterceptor.recheck();
+    }
+
+    /** True when the X surface window is the visible, interacting foreground window. */
+    public boolean isWindowActiveForInput() {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        boolean keyguardLocked = km != null && km.isKeyguardLocked();
+        return KeyFilterPolicy.isWindowActive(
+                !isFinishing() && !isDestroyed(),
+                hasAnyWindowFocus(),
+                resumedForInput,
+                isSurfaceVisibleForInput(),
+                windowFocusLostForInput,
+                surfaceInputActive,
+                keyguardLocked);
     }
 
     @Override
@@ -497,8 +572,25 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         startedForInput = false;
+        resumedForInput = false;
+        windowFocusedForInput = false;
+        surfaceInputActive = false;
         KeyInterceptor.recheck();
         super.onStop();
+    }
+
+    @Override
+    public void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        KeyInterceptor.recheck();
+    }
+
+    @Override
+    public void onDetachedFromWindow() {
+        windowFocusedForInput = false;
+        surfaceInputActive = false;
+        super.onDetachedFromWindow();
+        KeyInterceptor.recheck();
     }
 
     //Register the needed events to handle stylus as left, middle and right click
@@ -888,6 +980,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         applyWindowSettings();
+        applyWindowFocus(hasWindowFocus());
         LorieView lorieView = getLorieView();
 
         mInputHandler.reloadPreferences(prefs);
@@ -925,12 +1018,19 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         if (redirected)
             return;
+        resumedForInput = true;
+        windowFocusLostForInput = false;
 
         app.onActivityResumed(this);
 
         orientationListener.enable();
         setTerminalToolbarView();
         getLorieView().requestFocus();
+        KeyInterceptor.recheck();
+        Window w = getWindow();
+        View decor = w == null ? null : w.getDecorView();
+        if (decor != null)
+            decor.post(KeyInterceptor::recheck);
 
         lastServerHeartbeat = lastServerWatchdogRun = SystemClock.uptimeMillis();
         handler.postDelayed(serverWatchdog, SERVER_WATCHDOG_INTERVAL_MS);
@@ -961,6 +1061,11 @@ public class MainActivity extends AppCompatActivity {
             super.onPause();
             return;
         }
+        resumedForInput = false;
+        windowFocusedForInput = false;
+        surfaceInputActive = false;
+        KeyInterceptor.recheck();
+
 
         getLorieView().setKeyboardVisible(false);
 
@@ -1252,10 +1357,18 @@ public class MainActivity extends AppCompatActivity {
 
 
 
-    @SuppressLint("WrongConstant")
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        windowFocusedForInput = hasFocus;
+        windowFocusLostForInput = !hasFocus;
+        if (!hasFocus)
+            surfaceInputActive = false;
+        applyWindowFocus(hasFocus);
+    }
+
+    @SuppressLint("WrongConstant")
+    private void applyWindowFocus(boolean hasFocus) {
         KeyInterceptor.recheck();
 
         // The system bars come back when the window loses focus.
@@ -1467,6 +1580,8 @@ public class MainActivity extends AppCompatActivity {
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, @NonNull Configuration newConfig) {
         this.isInPictureInPictureMode = isInPictureInPictureMode;
         getLorieView().onPictureInPictureModeChanged(isInPictureInPictureMode);
+        if (isInPictureInPictureMode)
+            surfaceInputActive = false;
         final ViewPager pager = getTerminalToolbarViewPager();
         pager.setAlpha(isInPictureInPictureMode ? 0.f : prefs.adjustHeightForEK.get() ? 1.f : ((float) prefs.opacityEKBar.get())/100);
         findViewById(R.id.mouse_buttons).setAlpha(isInPictureInPictureMode ? 0.f : 0.7f);
@@ -1477,6 +1592,7 @@ public class MainActivity extends AppCompatActivity {
         layoutExtraKeysButton();
 
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        KeyInterceptor.recheck();
     }
 
     /**
@@ -1596,6 +1712,7 @@ public class MainActivity extends AppCompatActivity {
                 getLorieView().setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL));
 
             applyWindowSettings();
+            applyWindowFocus(hasWindowFocus());
         });
     }
 
@@ -1611,7 +1728,7 @@ public class MainActivity extends AppCompatActivity {
 
     public boolean shouldInterceptKeys() {
         View textInput = findViewById(R.id.terminal_toolbar_text_input);
-        if (mInputHandler == null || !hasWindowFocus() || (textInput != null && textInput.isFocused()))
+        if (mInputHandler == null || !isWindowActiveForInput() || (textInput != null && textInput.isFocused()))
             return false;
 
         return mInputHandler.shouldInterceptKeys();

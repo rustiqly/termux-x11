@@ -287,16 +287,48 @@ public class TouchInputHandler {
         mActivity.setExternalKeyboardConnected(externalKeyboardAvailable.get());
     }
 
+    private static final String INPUT_LOG_TAG = "OmdroidInput";
+
+    private static float sumAxis(MotionEvent e, int axis) {
+        float total = e.getAxisValue(axis);
+        for (int h = 0; h < e.getHistorySize(); h++)
+            total += e.getHistoricalAxisValue(axis, h);
+        return total;
+    }
+
+    @SuppressLint("InlinedApi")
+    private static void logMotionEvent(String path, View view, MotionEvent event) {
+        int action = event.getActionMasked();
+        int ptrs = event.getPointerCount();
+        int toolType = ptrs > 0 ? event.getToolType(event.getActionIndex()) : MotionEvent.TOOL_TYPE_UNKNOWN;
+        int cls = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? event.getClassification() : MotionEvent.CLASSIFICATION_NONE;
+        float gScrollX = 0f;
+        float gScrollY = 0f;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            gScrollX = sumAxis(event, MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE);
+            gScrollY = sumAxis(event, MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE);
+        }
+        android.util.Log.d(INPUT_LOG_TAG,
+                "path=" + path
+                        + " action=" + action + "(" + MotionEvent.actionToString(action) + ")"
+                        + " source=0x" + Integer.toHexString(event.getSource())
+                        + " toolType=" + toolType
+                        + " pointerCount=" + ptrs
+                        + " cls=" + cls
+                        + " vscroll=" + event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                        + " hscroll=" + event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                        + " relX=" + event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                        + " relY=" + event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+                        + " gscrollX=" + gScrollX
+                        + " gscrollY=" + gScrollY
+                        + " capture=" + view.hasPointerCapture());
+    }
+
     boolean isDexEvent(MotionEvent event) {
-        // Besides Samsung DeX, several external pointing devices (e.g. some
-        // Bluetooth keyboard+touchpad combos, see #1011) report their taps as
-        // SOURCE_MOUSE + TOOL_TYPE_FINGER (but not SOURCE_TOUCHPAD). Match those
-        // too so they go through the touchpad gesture path and tap-to-click /
-        // multi-finger taps work, instead of the hardware-mouse path which only
-        // forwards physical button state. Real mice use TOOL_TYPE_MOUSE and real
-        // touchpads report SOURCE_TOUCHPAD, so neither is affected.
-        int SOURCE_DEX = InputDevice.SOURCE_MOUSE;
-        return ((event.getSource() & SOURCE_DEX) == SOURCE_DEX)
+        int SOURCE_DEX = InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_TOUCHSCREEN;
+        return event.getPointerCount() > 0
+                && ((event.getSource() & SOURCE_DEX) == SOURCE_DEX)
                 && ((event.getSource() & InputDevice.SOURCE_TOUCHPAD) != InputDevice.SOURCE_TOUCHPAD)
                 && (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_FINGER);
     }
@@ -307,6 +339,22 @@ public class TouchInputHandler {
     }
 
     public boolean handleTouchEvent(View view0, View view, MotionEvent event) {
+        return handleMotionEvent("touch", view0, view, event);
+    }
+
+    public boolean handleHoverEvent(View view0, View view, MotionEvent event) {
+        return handleMotionEvent("hover", view0, view, event);
+    }
+
+    public boolean handleGenericMotionEvent(View view0, View view, MotionEvent event) {
+        return handleMotionEvent("genericMotion", view0, view, event);
+    }
+
+    public boolean handleCapturedPointerEvent(View view0, View view, MotionEvent event) {
+        return handleMotionEvent("captured", view0, view, event);
+    }
+
+    private boolean handleMotionEvent(String path, View view0, View view, MotionEvent event) {
         if (ignoreGamepadEvents && (event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK)))
             return true;
 
@@ -315,11 +363,26 @@ public class TouchInputHandler {
             mInjector.syncLockKeysState(event.getMetaState());
         }
 
-        // Regular touchpads and Dex touchpad (in captured mode) send events as finger too,
-        // but they should be handled as touchscreens with trackpad mode.
-        if (mTouchpadHandler != null && ((event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_FINGER &&
-                (event.getSource() & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) || isDexEvent(event)))
-            return mTouchpadHandler.handleTouchEvent(view0, view, event);
+        if (mTouchpadHandler != null)
+            logMotionEvent(path, view, event);
+
+        int action = event.getActionMasked();
+        int source = event.getSource();
+        int toolType = event.getPointerCount() > 0
+                ? event.getToolType(event.getActionIndex())
+                : MotionEvent.TOOL_TYPE_UNKNOWN;
+        boolean dex = isDexEvent(event);
+        boolean captured = hasPointerCapture(view);
+        int classification = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? event.getClassification() : MotionEvent.CLASSIFICATION_NONE;
+        boolean legacyFingerMouse = mHMListener.mTouchpadScroll.shouldDelegateLegacyFingerMouse(
+                source, toolType, action, classification);
+
+        // Dex touchpad (non-captured) and captured raw touchpad finger events stay on
+        // mTouchpadHandler (TrackpadInputStrategy + DeX button forwarding).
+        if (mTouchpadHandler != null
+                && (legacyFingerMouse || TouchpadScroll.shouldDelegateToTouchpadHandler(dex, captured, source, toolType, action)))
+            return mTouchpadHandler.handleMotionEvent(path, view0, view, event);
 
         if (view0 != view) {
             int[] view0Location = new int[2];
@@ -340,16 +403,14 @@ public class TouchInputHandler {
         if (event.getAction() == MotionEvent.ACTION_UP)
             setCapturingEnabled(true);
 
-        if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_STYLUS
-                || event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_ERASER)
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS
+                || toolType == MotionEvent.TOOL_TYPE_ERASER)
             return mStylusListener.onTouch(event);
 
-        if (!isDexEvent(event) && (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_MOUSE
-                || (event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE)
-                || (event.getSource() & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)
+        if (TouchpadScroll.shouldRouteToMouseHandler(dex, captured, source, toolType, action))
             return mHMListener.onTouch(view, event);
 
-        if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_FINGER) {
+        if (toolType == MotionEvent.TOOL_TYPE_FINGER) {
             // Dex touchpad (in non-captured mode) sends events as finger, but it should be considered as a mouse.
             if (isDexEvent(event) && mDexListener.onTouch(view, event))
                 return true;
@@ -999,6 +1060,7 @@ public class TouchInputHandler {
     }
 
     private class HardwareMouseListener {
+        private final TouchpadScroll mTouchpadScroll = new TouchpadScroll();
         private int savedBS = 0;
         private int currentBS = 0;
 
@@ -1017,48 +1079,75 @@ public class TouchInputHandler {
         };
 
         /** @noinspection ReassignedVariable, SuspiciousNameCombination*/
-        @SuppressLint("ClickableViewAccessibility")
+        @SuppressLint({"ClickableViewAccessibility", "InlinedApi"})
         boolean onTouch(View v, MotionEvent e) {
-            if (e.getAction() == MotionEvent.ACTION_SCROLL) {
+            logMotionEvent("mouse", v, e);
+
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_SCROLL) {
                 sendScrollEvent(e);
                 return true;
             }
 
-            if (!hasPointerCapture(v)) {
-                mRenderData.mapScreenPoint(e.getX(), e.getY(), mappedPoint);
-                if (mRenderData.setCursorPosition(mappedPoint[0], mappedPoint[1]))
-                    mInjector.sendCursorMove(mappedPoint[0], mappedPoint[1], false);
-            } else if (e.getAction() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
-                boolean axis_relative_x = e.getDevice().getMotionRange(MotionEvent.AXIS_RELATIVE_X) != null;
-                boolean mouse_relative = (e.getSource() & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
-                if (axis_relative_x || mouse_relative) {
-                    int axisX = axis_relative_x ? MotionEvent.AXIS_RELATIVE_X : MotionEvent.AXIS_X;
-                    int axisY = axis_relative_x ? MotionEvent.AXIS_RELATIVE_Y : MotionEvent.AXIS_Y;
-                    float x = e.getAxisValue(axisX);
-                    float y = e.getAxisValue(axisY);
-                    for (int h = 0; h < e.getHistorySize(); h++) {
-                        x += e.getHistoricalAxisValue(axisX, h);
-                        y += e.getHistoricalAxisValue(axisY, h);
+            int ptrs = e.getPointerCount();
+            int cls = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? e.getClassification() : MotionEvent.CLASSIFICATION_NONE;
+            float gScrollX = 0f;
+            float gScrollY = 0f;
+            if (cls == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                gScrollX = sumAxis(e, MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE);
+                gScrollY = sumAxis(e, MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE);
+            }
+            boolean gestureHandled = mTouchpadScroll.handleTouchpadGesture(
+                    action, cls, ptrs,
+                    ptrs >= 1 ? e.getPointerId(0) : -1,
+                    ptrs >= 1 ? e.getX(0) : 0f,
+                    ptrs >= 1 ? e.getY(0) : 0f,
+                    ptrs >= 2 ? e.getPointerId(1) : -1,
+                    ptrs >= 2 ? e.getX(1) : 0f,
+                    ptrs >= 2 ? e.getY(1) : 0f,
+                    gScrollX, gScrollY,
+                    mInjector::sendMouseWheelEvent);
+
+            if (!gestureHandled) {
+                if (!hasPointerCapture(v)) {
+                    mRenderData.mapScreenPoint(e.getX(), e.getY(), mappedPoint);
+                    if (mRenderData.setCursorPosition(mappedPoint[0], mappedPoint[1]))
+                        mInjector.sendCursorMove(mappedPoint[0], mappedPoint[1], false);
+                } else if (action == MotionEvent.ACTION_MOVE && ptrs == 1) {
+                    boolean axis_relative_x = e.getDevice() != null
+                            && e.getDevice().getMotionRange(MotionEvent.AXIS_RELATIVE_X) != null;
+                    boolean mouse_relative = (e.getSource() & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
+                    if (axis_relative_x || mouse_relative) {
+                        int axisX = axis_relative_x ? MotionEvent.AXIS_RELATIVE_X : MotionEvent.AXIS_X;
+                        int axisY = axis_relative_x ? MotionEvent.AXIS_RELATIVE_Y : MotionEvent.AXIS_Y;
+                        float x = e.getAxisValue(axisX);
+                        float y = e.getAxisValue(axisY);
+                        for (int h = 0; h < e.getHistorySize(); h++) {
+                            x += e.getHistoricalAxisValue(axisX, h);
+                            y += e.getHistoricalAxisValue(axisY, h);
+                        }
+                        float temp;
+
+                        switch (capturedPointerTransformation) {
+                            case CapturedPointerTransformation.CLOCKWISE:
+                                temp = x; x = -y; y = temp; break;
+                            case CapturedPointerTransformation.COUNTER_CLOCKWISE:
+                                temp = x; x = y; y = -temp; break;
+                            case CapturedPointerTransformation.UPSIDE_DOWN:
+                                x = -x; y = -y; break;
+                            default:
+                                break;
+                        }
+
+                        x *= mInjector.capturedPointerSpeedFactor * mMetrics.density;
+                        y *= mInjector.capturedPointerSpeedFactor * mMetrics.density;
+
+                        mInjector.sendCursorMove(x, y, true);
+                        if (axis_relative_x && mTouchpadHandler != null)
+                            mTouchpadHandler.mTapDetector.onTouchEvent(e);
                     }
-                    float temp;
-
-                    switch (capturedPointerTransformation) {
-                        case CapturedPointerTransformation.CLOCKWISE:
-                            temp = x; x = -y; y = temp; break;
-                        case CapturedPointerTransformation.COUNTER_CLOCKWISE:
-                            temp = x; x = y; y = -temp; break;
-                        case CapturedPointerTransformation.UPSIDE_DOWN:
-                            x = -x; y = -y; break;
-                        default:
-                            break;
-                    }
-
-                    x *= mInjector.capturedPointerSpeedFactor * mMetrics.density;
-                    y *= mInjector.capturedPointerSpeedFactor * mMetrics.density;
-
-                    mInjector.sendCursorMove(x, y, true);
-                    if (axis_relative_x && mTouchpadHandler != null)
-                        mTouchpadHandler.mTapDetector.onTouchEvent(e);
                 }
             }
 
