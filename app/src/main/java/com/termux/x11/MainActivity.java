@@ -69,6 +69,7 @@ import com.termux.x11.input.InputEventSender;
 import com.termux.x11.input.InputStub;
 import com.termux.x11.input.TouchInputHandler;
 import com.termux.x11.utils.FullscreenWorkaround;
+import com.termux.x11.utils.ImeResizePolicy;
 import com.termux.x11.utils.HardwareKeyWatch;
 import com.termux.x11.utils.KeyboardCapture;
 import com.termux.x11.utils.KeyFilterPolicy;
@@ -89,6 +90,7 @@ public class MainActivity extends AppCompatActivity {
     public static Handler handler = new Handler(Looper.getMainLooper());
     FrameLayout frm;
     private FullscreenWorkaround mFullscreenWorkaround;
+    private final ImeResizePolicy.WindowChangeGate mWindowChangeGate = new ImeResizePolicy.WindowChangeGate();
     private TouchInputHandler mInputHandler;
     protected ICmdEntryInterface service = null;
     public TermuxX11ExtraKeys mExtraKeys;
@@ -244,7 +246,8 @@ public class MainActivity extends AppCompatActivity {
                 name = "dex";
             else
                 name = "external";
-            LorieView.sendWindowChange(screenWidth, screenHeight, framerate, name);
+            if (mWindowChangeGate.shouldSend(LorieView.connected(), screenWidth, screenHeight, framerate, name))
+                LorieView.sendWindowChange(screenWidth, screenHeight, framerate, name);
         });
 
         registerReceiver(receiver, new IntentFilter(ACTION_START) {{
@@ -306,6 +309,8 @@ public class MainActivity extends AppCompatActivity {
         windowFocusedForInput = false;
         surfaceInputActive = false;
         unregisterReceiver(receiver);
+        if (mFullscreenWorkaround != null)
+            mFullscreenWorkaround.onDestroy();
         super.onDestroy();
         // r8: a destroyed activity never keeps a docked keyboard or mouse.
         KeyInterceptor.recheck();
@@ -679,7 +684,7 @@ public class MainActivity extends AppCompatActivity {
                 service = null;
 
                 Log.v("Lorie", "Disconnected");
-                runOnUiThread(() -> { LorieView.connect(-1); clientConnectedStateChanged();} );
+                runOnUiThread(() -> { mWindowChangeGate.reset(); LorieView.connect(-1); clientConnectedStateChanged();} );
             }, 0);
         } catch (RemoteException ignored) {}
 
@@ -715,6 +720,7 @@ public class MainActivity extends AppCompatActivity {
             if (fd != null) {
                 Log.v("MainActivity", "Extracting X connection socket.");
                 LorieView.connect(fd.detachFd());
+                mWindowChangeGate.reset();
                 getLorieView().triggerCallback();
                 clientConnectedStateChanged();
                 getLorieView().reloadPreferences(prefs);

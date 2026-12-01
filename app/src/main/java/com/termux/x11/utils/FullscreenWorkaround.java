@@ -6,6 +6,9 @@ import static android.view.WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST;
 
 import android.app.Activity;
 import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -19,12 +22,14 @@ import androidx.core.view.WindowInsetsCompat;
 
 import com.termux.x11.MainActivity;
 import com.termux.x11.Prefs;
+import com.termux.x11.R;
 
 import java.util.List;
 
 /**
  * Keeps the X surface container clear of the soft keyboard, triggering the resize at the
- * <em>start</em> of the IME inset animation rather than waiting for the animation to settle.
+ * <em>start</em> of the IME inset animation and coalescing animation-start / settled-end / rapid
+ * retarget bursts into one X-root resize per keyboard toggle.
  *
  * <p>Background (https://issuetracker.google.com/issues/36911528): a fullscreen immersive window
  * ({@code FLAG_FULLSCREEN}, {@code fitsSystemWindows=false}) is not reliably resized by the
@@ -39,13 +44,13 @@ import java.util.List;
  *
  * <ul>
  *   <li>At animation start ({@code onPrepare} -> end-state {@code onApplyWindowInsets} ->
- *       {@code onStart}), the content view's bottom padding jumps immediately to the animation's
- *       final IME inset. {@code LorieView} re-measures to the resized height, its
- *       {@code SurfaceHolder} fires {@code surfaceChanged} -> {@code sendWindowChange} in frame 0
- *       (halving the <em>resized</em> height on the half-resolution path), and the extra-keys bar
- *       stays anchored directly above the keyboard.
+ *       {@code onStart}), the cold/start resize jumps immediately to the animation's final IME
+ *       inset so {@code LorieView} re-measures and sends {@code sendWindowChange} in frame 0.
  *   <li>Per-frame {@code onProgress} ticks are ignored so the X root is never spammed mid-slide.
- *   <li>At {@code onEnd}, any cancelled or retargeted animation reconciles against settled insets.
+ *   <li>At {@code onEnd} (or mid-flight retargets), differences within
+ *       {@link ImeResizePolicy#IME_RESIZE_TOLERANCE_PX} are absorbed without resizing, and real
+ *       changes arriving within {@link ImeResizePolicy#IME_RESIZE_SETTLE_MS} of the previous resize
+ *       are deferred on the main handler so rapid bursts coalesce to the latest value.
  *   <li>If an OEM does not animate (or never dispatches {@code Type.ime()} insets), settled
  *       {@code OnApplyWindowInsets} and the historical {@code OnGlobalLayoutListener} visible-frame
  *       check stay wired as fail-open fallbacks.
@@ -62,8 +67,11 @@ public class FullscreenWorkaround {
     @Nullable
     private final FrameLayout mRootContent;
     private final ImeResizePolicy.Tracker mTracker = new ImeResizePolicy.Tracker();
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mPendingSettleRunnable = this::onSettleTimeout;
     @Nullable
     private WindowInsetsCompat mLastInsets;
+    private boolean mDestroyed = false;
 
     private FullscreenWorkaround(Activity activity) {
         mActivity = activity;
@@ -73,6 +81,17 @@ public class FullscreenWorkaround {
         if (mRootContent == null) {
             return;
         }
+
+        mRootContent.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(@NonNull View v) {
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(@NonNull View v) {
+                mHandler.removeCallbacks(mPendingSettleRunnable);
+            }
+        });
 
         // Legacy settled-inset fallback for OEMs that neither animate nor deliver Type.ime() insets.
         contentContainer.getViewTreeObserver().addOnGlobalLayoutListener(this::possiblyResizeChildOfContent);
@@ -85,13 +104,14 @@ public class FullscreenWorkaround {
             int rootImeBottom = rootInsets != null
                     ? rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
                     : dispatchedImeBottom;
-            int target = mTracker.onApplyWindowInsets(
+            ImeResizePolicy.Decision decision = mTracker.onApplyWindowInsets(
                     resizeAllowedForInsets(),
                     imeVisible,
                     dispatchedImeBottom,
                     rootImeBottom,
-                    containerHeight());
-            applyPadding(target, insets);
+                    containerHeight(),
+                    SystemClock.uptimeMillis());
+            handleDecision(decision, insets, true);
             return insets;
         });
 
@@ -108,7 +128,7 @@ public class FullscreenWorkaround {
                                     animation.getTypeMask(), WindowInsetsCompat.Type.ime())) {
                                 return;
                             }
-                            mTracker.onAnimationPrepare();
+                            mTracker.onAnimationPrepare(SystemClock.uptimeMillis());
                         }
 
                         @NonNull
@@ -126,7 +146,7 @@ public class FullscreenWorkaround {
                             int rootImeBottom = hasRoot
                                     ? rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
                                     : 0;
-                            int target = mTracker.onAnimationStart(
+                            ImeResizePolicy.Decision decision = mTracker.onAnimationStart(
                                     resizeAllowedForInsets(),
                                     bounds.getLowerBound().bottom,
                                     bounds.getUpperBound().bottom,
@@ -134,8 +154,9 @@ public class FullscreenWorkaround {
                                     rootImeVisible,
                                     rootImeBottom,
                                     computeAncestorBottomInset(),
-                                    containerHeight());
-                            applyPadding(target, mLastInsets);
+                                    containerHeight(),
+                                    SystemClock.uptimeMillis());
+                            handleDecision(decision, mLastInsets, true);
                             return bounds;
                         }
 
@@ -161,14 +182,15 @@ public class FullscreenWorkaround {
                             int rootImeBottom = hasRoot
                                     ? rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
                                     : 0;
-                            int target = mTracker.onAnimationEnd(
+                            ImeResizePolicy.Decision decision = mTracker.onAnimationEnd(
                                     resizeAllowedForInsets(),
                                     hasRoot,
                                     rootImeVisible,
                                     rootImeBottom,
                                     computeAncestorBottomInset(),
-                                    containerHeight());
-                            applyPadding(target, mLastInsets);
+                                    containerHeight(),
+                                    SystemClock.uptimeMillis());
+                            handleDecision(decision, mLastInsets, true);
                         }
                     });
         } catch (Throwable t) {
@@ -179,14 +201,30 @@ public class FullscreenWorkaround {
     }
 
     /**
-     * Clears transient animation bookkeeping across rotation, fold/unfold or display moves so a
-     * cancelled animation whose {@code onEnd} was dropped can never wedge later inset updates.
+     * Clears transient animation and settle bookkeeping across rotation, fold/unfold or display
+     * moves so a dropped {@code onEnd} or pending portrait resize can never wedge later inset
+     * updates.
      */
     public void onConfigurationChanged() {
+        mHandler.removeCallbacks(mPendingSettleRunnable);
         mTracker.onConfigurationChanged();
         if (mRootContent != null) {
             ViewCompat.requestApplyInsets(mRootContent);
         }
+    }
+
+    /** Cancels any pending deferred settle callback when the hosting activity is destroyed. */
+    public void onDestroy() {
+        mDestroyed = true;
+        mHandler.removeCallbacks(mPendingSettleRunnable);
+    }
+
+    private void onSettleTimeout() {
+        if (mDestroyed || mRootContent == null || mActivity.isFinishing() || mActivity.isDestroyed()) {
+            return;
+        }
+        ImeResizePolicy.Decision decision = mTracker.onSettleTimeout(SystemClock.uptimeMillis());
+        handleDecision(decision, mLastInsets, true);
     }
 
     private void possiblyResizeChildOfContent() {
@@ -195,8 +233,9 @@ public class FullscreenWorkaround {
         }
         boolean resizeAllowed = resizeAllowedForInsets();
         if (!resizeAllowed) {
-            int target = mTracker.onLegacyGlobalLayout(false, false, 0, 0, containerHeight());
-            applyPadding(target, mLastInsets);
+            ImeResizePolicy.Decision decision = mTracker.onLegacyGlobalLayout(
+                    false, false, 0, 0, containerHeight(), SystemClock.uptimeMillis());
+            handleDecision(decision, mLastInsets, false);
             return;
         }
         if (mTracker.isAnimating() || mTracker.hasObservedImeInsets()) {
@@ -214,17 +253,59 @@ public class FullscreenWorkaround {
                 mActivity.hasWindowFocus());
         int rootHeight = mRootContent.getRootView().getHeight();
         int usableHeightNow = computeUsableHeight(mRootContent);
-        int target = mTracker.onLegacyGlobalLayout(
+        ImeResizePolicy.Decision decision = mTracker.onLegacyGlobalLayout(
                 true,
                 legacyAllowed,
                 rootHeight,
                 usableHeightNow,
-                containerHeight());
-        applyPadding(target, mLastInsets);
+                containerHeight(),
+                SystemClock.uptimeMillis());
+        // Avoid flooding logcat on idle 0->0 global layout ticks before Type.ime() is observed.
+        boolean logIgnored = decision.candidateBottom != 0 || decision.bottomInset != 0;
+        handleDecision(decision, mLastInsets, logIgnored);
+    }
+
+    private void handleDecision(
+            ImeResizePolicy.Decision decision,
+            @Nullable WindowInsetsCompat insets,
+            boolean logIgnored) {
+        if (mRootContent == null) {
+            return;
+        }
+        if (decision.cancelPending) {
+            mHandler.removeCallbacks(mPendingSettleRunnable);
+        }
+        switch (decision.action) {
+            case APPLY: {
+                mHandler.removeCallbacks(mPendingSettleRunnable);
+                applyPadding(decision, insets);
+                break;
+            }
+            case DEFER: {
+                if (logIgnored) {
+                    ImeResizePolicy.ScreenSize candidateSize =
+                            resolveXRootForBottom(decision.candidateBottom, insets);
+                    Log.i(LOG_TAG, decision.formatLogLine(candidateSize));
+                }
+                mHandler.removeCallbacks(mPendingSettleRunnable);
+                mHandler.postDelayed(mPendingSettleRunnable, Math.max(1L, decision.deferDelayMs));
+                break;
+            }
+            case IGNORE: {
+                if (logIgnored) {
+                    ImeResizePolicy.ScreenSize candidateSize =
+                            resolveXRootForBottom(decision.candidateBottom, insets);
+                    Log.i(LOG_TAG, decision.formatLogLine(candidateSize));
+                }
+                syncSystemBarPaddingOnly(decision.bottomInset, insets);
+                break;
+            }
+        }
     }
 
     /**
-     * Applies the resolved bottom inset as bottom padding on {@link #mRootContent}.
+     * Applies the resolved bottom inset as bottom padding on {@link #mRootContent} and emits
+     * exactly one structured {@code ime-resize:} log line per applied X-root resize.
      *
      * <p>Using bottom padding instead of shrinking {@code LayoutParams.height} keeps
      * {@code mRootContent} {@code MATCH_PARENT} across rotations/display moves and keeps its solid
@@ -232,10 +313,50 @@ public class FullscreenWorkaround {
      * while shrinking {@code R.id.frame} / {@code LorieView} and keeping the bottom-anchored
      * extra-keys bar and summon button seated directly above the keyboard.
      */
-    private void applyPadding(int bottomInset, @Nullable WindowInsetsCompat insets) {
+    private void applyPadding(ImeResizePolicy.Decision decision, @Nullable WindowInsetsCompat insets) {
         if (mRootContent == null) {
             return;
         }
+        int[] padding = resolvePadding(decision.bottomInset, insets);
+        int left = padding[0];
+        int top = padding[1];
+        int right = padding[2];
+        int bottom = padding[3];
+        ImeResizePolicy.ScreenSize xRoot = resolveXRootForPadding(left, top, right, bottom);
+        if (mRootContent.getPaddingLeft() == left
+                && mRootContent.getPaddingTop() == top
+                && mRootContent.getPaddingRight() == right
+                && mRootContent.getPaddingBottom() == bottom) {
+            Log.i(LOG_TAG, "ime-resize: ignored " + xRoot.width + "x" + xRoot.height
+                    + " src=" + decision.source.label
+                    + " delta=" + decision.deltaPx
+                    + " t=" + decision.elapsedSinceAnimStartMs
+                    + " reason=padding-unchanged");
+            return;
+        }
+        Log.i(LOG_TAG, decision.formatLogLine(xRoot));
+        mRootContent.setPadding(left, top, right, bottom);
+    }
+
+    private void syncSystemBarPaddingOnly(int bottomInset, @Nullable WindowInsetsCompat insets) {
+        if (mRootContent == null) {
+            return;
+        }
+        int[] padding = resolvePadding(bottomInset, insets);
+        int left = padding[0];
+        int top = padding[1];
+        int right = padding[2];
+        int bottom = padding[3];
+        if (mRootContent.getPaddingLeft() == left
+                && mRootContent.getPaddingTop() == top
+                && mRootContent.getPaddingRight() == right
+                && mRootContent.getPaddingBottom() == bottom) {
+            return;
+        }
+        mRootContent.setPadding(left, top, right, bottom);
+    }
+
+    private int[] resolvePadding(int bottomInset, @Nullable WindowInsetsCompat insets) {
         Prefs p = MainActivity.getPrefs();
         boolean fullscreen = p == null || p.fullscreen.get();
         int left = 0;
@@ -249,19 +370,30 @@ public class FullscreenWorkaround {
             right = sysBars.right;
             bottom = Math.max(sysBars.bottom, bottom);
         }
-        if (mRootContent.getPaddingLeft() == left
-                && mRootContent.getPaddingTop() == top
-                && mRootContent.getPaddingRight() == right
-                && mRootContent.getPaddingBottom() == bottom) {
-            return;
+        return new int[] { left, top, right, bottom };
+    }
+
+    private ImeResizePolicy.ScreenSize resolveXRootForBottom(int bottomInset, @Nullable WindowInsetsCompat insets) {
+        int[] padding = resolvePadding(bottomInset, insets);
+        return resolveXRootForPadding(padding[0], padding[1], padding[2], padding[3]);
+    }
+
+    private ImeResizePolicy.ScreenSize resolveXRootForPadding(int left, int top, int right, int bottom) {
+        int surfaceW = Math.max(0, containerWidth() - left - right);
+        int availableH = Math.max(0, containerHeight() - top - extraKeysBottomPadding());
+        int surfaceH = ImeResizePolicy.targetSurfaceHeight(availableH, bottom);
+        Prefs p = MainActivity.getPrefs();
+        if (p == null) {
+            return new ImeResizePolicy.ScreenSize(surfaceW, surfaceH);
         }
-        int containerH = containerHeight();
-        int surfaceH = ImeResizePolicy.targetSurfaceHeight(containerH, bottom);
-        Log.i(LOG_TAG, "ime-resize: bottom=" + bottom
-                + " surface=" + surfaceH
-                + " container=" + containerH
-                + " src=" + mTracker.lastSource().label);
-        mRootContent.setPadding(left, top, right, bottom);
+        return ImeResizePolicy.resolveScreenSize(
+                surfaceW,
+                surfaceH,
+                p.displayResolutionMode.get(),
+                p.displayScale.get(),
+                p.displayResolutionExact.get(),
+                p.displayResolutionCustom.get(),
+                p.adjustResolution.get());
     }
 
     private boolean resizeAllowedForInsets() {
@@ -270,6 +402,20 @@ public class FullscreenWorkaround {
                 resizesForKeyboard(),
                 p == null || p.Reseed.get(),
                 SamsungDexUtils.checkDeXEnabled(mActivity));
+    }
+
+    private int containerWidth() {
+        if (mRootContent == null) {
+            return 0;
+        }
+        int w = mRootContent.getWidth();
+        if (w > 0) {
+            return w;
+        }
+        if (mRootContent.getParent() instanceof View) {
+            return Math.max(0, ((View) mRootContent.getParent()).getWidth());
+        }
+        return 0;
     }
 
     private int containerHeight() {
@@ -284,6 +430,14 @@ public class FullscreenWorkaround {
             return Math.max(0, ((View) mRootContent.getParent()).getHeight());
         }
         return 0;
+    }
+
+    private int extraKeysBottomPadding() {
+        if (mRootContent == null) {
+            return 0;
+        }
+        View frame = mRootContent.findViewById(R.id.frame);
+        return frame != null ? Math.max(0, frame.getPaddingBottom()) : 0;
     }
 
     /** Bottom pixels already consumed between {@code DecorView} and {@code android.R.id.content}. */
