@@ -503,6 +503,9 @@ public class LorieView extends FrameLayout implements InputStub {
             mCallback.inputTransformChanged(p.x, p.y, getInputTransform());
     }
 
+    private final com.termux.x11.utils.ImeResizePolicy.WindowChangeGate windowChangeGate =
+            new com.termux.x11.utils.ImeResizePolicy.WindowChangeGate();
+
     private void sendWindowChange() {
         String name;
         int framerate = (int) (getDisplay() != null ? getDisplay().getRefreshRate() : 30);
@@ -514,7 +517,8 @@ public class LorieView extends FrameLayout implements InputStub {
         else
             name = "external";
 
-        sendWindowChange(mNativeContext, p.x, p.y, framerate, name);
+        if (windowChangeGate.shouldSend(connected(), p.x, p.y, framerate, name))
+            sendWindowChange(mNativeContext, p.x, p.y, framerate, name);
     }
 
     @Keep
@@ -823,7 +827,7 @@ public class LorieView extends FrameLayout implements InputStub {
     @FastNative private native void sendSync(long ptr, int serial);
 
     // Public API stays free of the native pointer; it's threaded through to an overload below.
-    public void connect(int fd) { connect(mNativeContext, fd); }
+    public void connect(int fd) { windowChangeGate.reset(); connect(mNativeContext, fd); }
     @FastNative private static native void connect(long ptr, int fd);
 
     public boolean connected() { return connected(mNativeContext); }

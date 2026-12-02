@@ -106,6 +106,7 @@ public class MainActivity extends AppCompatActivity {
     public static Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable connectRetry = this::tryConnect;
     FrameLayout frm;
+    private ImeHeightProvider imeHeightProvider;
     TouchInputHandler mInputHandler;
     protected ICmdEntryInterface service = null;
     public TermuxX11ExtraKeys mExtraKeys;
@@ -419,7 +420,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        ImeHeightProvider.assistActivity(this);
+        imeHeightProvider = ImeHeightProvider.assistActivity(this);
 
         IBinder pendingConnection = app.pendingConnections.remove(tag);
         if (pendingConnection != null)
@@ -475,6 +476,7 @@ public class MainActivity extends AppCompatActivity {
         resumedForInput = false;
         windowFocusedForInput = false;
         surfaceInputActive = false;
+        if (imeHeightProvider != null) imeHeightProvider.onDestroy();
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
         if (mInputHandler != null)
@@ -1334,6 +1336,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        if (imeHeightProvider != null) imeHeightProvider.onConfigurationChanged();
         super.onConfigurationChanged(newConfig);
         if (redirected)
             return;
