@@ -43,6 +43,7 @@ android {
     packagingOptions.jniLibs.useLegacyPackaging false
     buildFeatures.aidl true
     buildFeatures.buildConfig true
+    testOptions.unitTests.includeAndroidResources = true
 }
 
 dependencies {
@@ -55,6 +56,7 @@ dependencies {
     // a flat project path without declaring an unused shell-loader application.
     compileOnly project(findProject(':termux-x11-stub') ? ':termux-x11-stub' : ':shell-loader:stub')
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
 }
 afterEvaluate {
     tasks.register("generatePrefs") {

@@ -52,11 +52,14 @@ public class LorieApp extends Application {
     public void onCreate() {
         super.onCreate();
 
-        // A platform-supplied Context can identify as the host app's package in sharedUid builds.
+        // A shared-UID context may identify as another package. Use the installed
+        // application's identity: the library's BuildConfig cannot represent
+        // every application flavor (or an applicationIdSuffix).
         Context prefsCtx = this;
-        if (!BuildConfig.APPLICATION_ID.equals(getPackageName())) {
+        String applicationPackage = getApplicationInfo().packageName;
+        if (!applicationPackage.equals(getPackageName())) {
             try {
-                prefsCtx = createPackageContext(BuildConfig.APPLICATION_ID, 0);
+                prefsCtx = createPackageContext(applicationPackage, 0);
             } catch (PackageManager.NameNotFoundException e) {
                 throw new RuntimeException(e);
             }
