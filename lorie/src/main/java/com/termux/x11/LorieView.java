@@ -68,6 +68,7 @@ public class LorieView extends FrameLayout implements InputStub {
     public static volatile ImeEditSink imeEditSink;
     private boolean imePassword;
     private String emittedImeTail = "";
+    private CharSequence currentComposingText;
     private float rendererZoom = 100f;
     private static final Rect NO_INSETS = new Rect();
 
@@ -95,8 +96,6 @@ public class LorieView extends FrameLayout implements InputStub {
     private boolean dimensionsFrozen = false;
     boolean commitedText = false;
     private final InputConnection mConnection = new BaseInputConnection(this, false) {
-        private CharSequence currentComposingText = null;
-
         // We can not inspect X windows and get currently edited text
         // or even check if currently focused element in window is editable.
         @Override public Editable getEditable() {
@@ -994,7 +993,19 @@ public class LorieView extends FrameLayout implements InputStub {
     public void sendLockKeysState(int state) { sendLockKeysState(mNativeContext, state); }
     @FastNative private native void sendLockKeysState(long ptr, int state);
 
-    public boolean sendKeyEvent(int scanCode, int keyCode, boolean keyDown) { return sendKeyEvent(mNativeContext, scanCode, keyCode, keyDown); }
+    public boolean sendKeyEvent(int scanCode, int keyCode, boolean keyDown) {
+        ImeEditSink sink = imeEditSink;
+        if (keyDown && sink != null) {
+            // A physical key can move the caret or focus without changing the outer
+            // X window. Do not let the next IME candidate replace the old preedit.
+            sink.reset();
+            emittedImeTail = "";
+            boolean composing = currentComposingText != null;
+            mConnection.finishComposingText();
+            if (composing) mIMM.restartInput(this);
+        }
+        return sendKeyEvent(mNativeContext, scanCode, keyCode, keyDown);
+    }
     @FastNative private native boolean sendKeyEvent(long ptr, int scanCode, int keyCode, boolean keyDown);
 
     public void sendTextEvent(byte[] text) { sendTextEvent(mNativeContext, text); }
