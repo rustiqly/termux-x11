@@ -316,7 +316,10 @@ public class LorieView extends FrameLayout implements InputStub {
             if (sink != null && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
                 boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
                 int unicode = event.getUnicodeChar();
-                if (unicode >= 32 && !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
+                if (event.isCtrlPressed() || event.isAltPressed() || event.isMetaPressed()
+                        || KeyEvent.isModifierKey(event.getKeyCode()))
+                    return LorieView.this.dispatchKeyEvent(event);
+                if (unicode >= 32 && Character.isValidCodePoint(unicode)) {
                     if (!down) return true;
                     String text = new String(Character.toChars(unicode));
                     if (!sink.replace(0, 0, text)) return false;
@@ -327,6 +330,17 @@ public class LorieView extends FrameLayout implements InputStub {
                     return deleteSurroundingTextInCodePoints(1, 0);
                 if (down && event.getKeyCode() == KeyEvent.KEYCODE_FORWARD_DEL)
                     return deleteSurroundingTextInCodePoints(0, 1);
+                switch (event.getKeyCode()) {
+                    case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
+                    case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    case KeyEvent.KEYCODE_TAB: case KeyEvent.KEYCODE_SPACE: case KeyEvent.KEYCODE_ENTER:
+                    case KeyEvent.KEYCODE_DEL: case KeyEvent.KEYCODE_FORWARD_DEL: case KeyEvent.KEYCODE_ESCAPE:
+                    case KeyEvent.KEYCODE_MOVE_HOME: case KeyEvent.KEYCODE_MOVE_END:
+                    case KeyEvent.KEYCODE_PAGE_UP: case KeyEvent.KEYCODE_PAGE_DOWN:
+                        break;
+                    default:
+                        return LorieView.this.dispatchKeyEvent(event);
+                }
                 if (down) { currentComposingText = null; emittedImeTail = ""; }
                 return sink.key(event.getKeyCode(), down);
             }
