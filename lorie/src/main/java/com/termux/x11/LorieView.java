@@ -48,6 +48,8 @@ import android.widget.FrameLayout;
 import androidx.core.math.MathUtils;
 
 import com.termux.x11.input.InputStub;
+import com.termux.x11.input.ComposingTextEdit;
+import com.termux.x11.input.ImeEditSink;
 import com.termux.x11.utils.HardwareKeyWatch;
 import com.termux.x11.utils.ImeResizePolicy;
 import com.termux.x11.utils.SamsungDexUtils;
@@ -62,6 +64,10 @@ import dalvik.annotation.optimization.FastNative;
 @Keep @SuppressLint("WrongConstant")
 @SuppressWarnings("deprecation")
 public class LorieView extends FrameLayout implements InputStub {
+    // Optional process-scoped embedding hook. Standalone Termux:X11 keeps its native route.
+    public static volatile ImeEditSink imeEditSink;
+    private boolean imePassword;
+    private String emittedImeTail = "";
     private float rendererZoom = 100f;
     private static final Rect NO_INSETS = new Rect();
 
@@ -164,6 +170,13 @@ public class LorieView extends FrameLayout implements InputStub {
         }
 
         void sendKey(int k) {
+            ImeEditSink sink = imeEditSink;
+            if (sink != null) {
+                emittedImeTail = "";
+                sink.key(k, true);
+                sink.key(k, false);
+                return;
+            }
             LorieView.this.sendKeyEvent(0, k, true);
             LorieView.this.sendKeyEvent(0, k, false);
         }
@@ -176,6 +189,11 @@ public class LorieView extends FrameLayout implements InputStub {
         }
 
         @Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            return deleteText(beforeLength, afterLength, false);
+        }
+
+        boolean deleteText(int beforeLength, int afterLength, boolean codePoints) {
+            if (beforeLength < 0 || afterLength < 0) return false;
             if (requestedPos != -1 && requestedPos > currentPos && beforeLength > 0) {
                 // sometimes gboard sees following whitespace and wants to remove it.
                 // but we do not want to send backspace key events
@@ -191,12 +209,25 @@ public class LorieView extends FrameLayout implements InputStub {
                 keyReleaseHandler.removeMessages(KeyEvent.KEYCODE_DEL);
             }
 
-            sendKeysWithoutCtrlAlt(() -> {
-                for (int i=0; i<beforeLength; i++)
-                    sendKey(KeyEvent.KEYCODE_DEL);
-                for (int i=0; i<afterLength; i++)
-                    sendKey(KeyEvent.KEYCODE_FORWARD_DEL);
-            });
+            ImeEditSink sink = imeEditSink;
+            if (sink != null) {
+                int deleted = codePoints ? beforeLength : ComposingTextEdit.deletionCodePoints(emittedImeTail, beforeLength);
+                if (!sink.replace(deleted, afterLength, "")) return false;
+                emittedImeTail = ComposingTextEdit.updateTail(emittedImeTail, deleted, "");
+                if (currentComposingText != null) {
+                    String composing = currentComposingText.toString();
+                    int points = composing.codePointCount(0, composing.length());
+                    currentComposingText = composing.substring(0, composing.offsetByCodePoints(
+                            composing.length(), -Math.min(points, deleted)));
+                }
+            } else {
+                sendKeysWithoutCtrlAlt(() -> {
+                    for (int i=0; i<beforeLength; i++)
+                        sendKey(KeyEvent.KEYCODE_DEL);
+                    for (int i=0; i<afterLength; i++)
+                        sendKey(KeyEvent.KEYCODE_FORWARD_DEL);
+                });
+            }
 
             currentPos -= beforeLength;
             if (currentPos <= 1)
@@ -206,7 +237,7 @@ public class LorieView extends FrameLayout implements InputStub {
         }
 
         @Override public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
-            return deleteSurroundingText(beforeLength, afterLength);
+            return deleteText(beforeLength, afterLength, true);
         }
 
         /**
@@ -215,22 +246,18 @@ public class LorieView extends FrameLayout implements InputStub {
          *
          * @noinspection SameReturnValue*/
         boolean replaceText(CharSequence newText, boolean reuse) {
-            int oldLen = currentComposingText != null ? currentComposingText.length() : 0;
-            int newLen = newText != null ? newText.length() : 0;
-            if (oldLen > 0 && newLen > 0 && (currentComposingText.toString().startsWith(newText.toString())
-                    || newText.toString().startsWith(currentComposingText.toString()))) {
-                for (int i=0; i < oldLen - newLen; i++)
-                    sendKey(KeyEvent.KEYCODE_DEL);
-                if (newLen > oldLen)
-                    sendTextEvent(newText.subSequence(oldLen, newLen).toString().getBytes(UTF_8));
+            ComposingTextEdit edit = ComposingTextEdit.between(currentComposingText, newText);
+            ImeEditSink sink = imeEditSink;
+            if (sink != null) {
+                if (!sink.replace(edit.deleteBefore, 0, edit.text)) return false;
+                emittedImeTail = ComposingTextEdit.updateTail(emittedImeTail, edit.deleteBefore, edit.text);
             } else {
-                for (int i = 0; i < oldLen; i++)
+                for (int i = 0; i < edit.deleteBefore; i++)
                     sendKey(KeyEvent.KEYCODE_DEL);
-                if (newText != null)
-                    sendTextEvent(newText.toString().getBytes(UTF_8));
+                if (!edit.text.isEmpty()) sendTextEvent(edit.text.getBytes(UTF_8));
             }
 
-            currentComposingText = reuse ? newText : null;
+            currentComposingText = reuse && newText != null ? newText.toString() : null;
 
             if (activity.useTermuxEKBarBehaviour && activity.mExtraKeys != null)
                 activity.mExtraKeys.unsetSpecialKeys();
@@ -286,7 +313,31 @@ public class LorieView extends FrameLayout implements InputStub {
 
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
+            ImeEditSink sink = imeEditSink;
+            if (sink != null && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
+                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+                int unicode = event.getUnicodeChar();
+                if (unicode >= 32 && !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
+                    if (!down) return true;
+                    String text = new String(Character.toChars(unicode));
+                    if (!sink.replace(0, 0, text)) return false;
+                    emittedImeTail = ComposingTextEdit.updateTail(emittedImeTail, 0, text);
+                    return true;
+                }
+                if (down && event.getKeyCode() == KeyEvent.KEYCODE_DEL)
+                    return deleteSurroundingTextInCodePoints(1, 0);
+                if (down && event.getKeyCode() == KeyEvent.KEYCODE_FORWARD_DEL)
+                    return deleteSurroundingTextInCodePoints(0, 1);
+                if (down) { currentComposingText = null; emittedImeTail = ""; }
+                return sink.key(event.getKeyCode(), down);
+            }
             return LorieView.this.dispatchKeyEvent(event);
+        }
+
+        @Override public void closeConnection() {
+            currentComposingText = null;
+            emittedImeTail = "";
+            super.closeConnection();
         }
 
         @Override
@@ -763,15 +814,33 @@ public class LorieView extends FrameLayout implements InputStub {
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-        if (activity.prefs.enforceCharBasedInput.get())
+        if (imeEditSink != null)
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | (imePassword
+                    ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_FLAG_AUTO_CORRECT);
+        else if (activity.prefs.enforceCharBasedInput.get())
             outAttrs.inputType = InputType.TYPE_NULL;
         else
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_NORMAL;
         outAttrs.actionLabel = "↵";
         // Note that IME_ACTION_NONE cannot be used as that makes it impossible to input newlines using the on-screen
         // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         return mConnection;
+    }
+
+    public void discardImeComposition() {
+        emittedImeTail = "";
+        mConnection.finishComposingText();
+        mIMM.restartInput(this);
+    }
+
+    /** The embedding host's text-focus sensor supplies password purpose without reading field text. */
+    public void setImePassword(boolean password) {
+        if (imePassword == password) return;
+        imePassword = password;
+        emittedImeTail = "";
+        mConnection.finishComposingText();
+        if (imeEditSink != null) mIMM.restartInput(this);
     }
 
     /**
@@ -799,6 +868,11 @@ public class LorieView extends FrameLayout implements InputStub {
      * @noinspection unused
      */
     @Keep void resetIme() {
+        ImeEditSink sink = imeEditSink;
+        if (sink != null) {
+            sink.reset();
+            post(() -> { emittedImeTail = ""; mConnection.finishComposingText(); });
+        }
         if (!commitedText)
             return;
 
